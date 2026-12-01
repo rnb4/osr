@@ -60,6 +60,14 @@ struct Args {
     #[arg(long)]
     seed: Option<u64>,
 
+    /// Roll each table file as one whole document instead of picking a line (tables inside it are still rolled as tables)
+    #[arg(short, long)]
+    template: bool,
+
+    /// Never pick the same table entry twice across --count rolls (tables inside entries can still repeat)
+    #[arg(short, long)]
+    unique: bool,
+
     /// Maximum number of tables deep one roll may go
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
     max_depth: u32,
@@ -75,14 +83,14 @@ fn main() {
     let mut tables = Tables::new(args.max_depth as usize);
     let mut rolls = Vec::with_capacity(args.rolls.len());
     for text in &args.rolls {
-        match tables.resolve(text, Path::new("")) {
+        match tables.resolve(text, Path::new(""), args.template) {
             Ok(roll) => rolls.push(roll),
             Err(err) => return error(err),
         }
     }
 
     // Piped numbers pick entries for the tables named on the command line, in order.
-    let table_count = rolls.iter().filter(|roll| matches!(roll, Roll::Table(_))).count();
+    let table_count = rolls.iter().filter(|roll| matches!(roll, Roll::Table(key) if !key.template)).count();
     let piped = if table_count > 0 && !io::stdin().is_terminal() {
         match read_piped(io::stdin().lock()) {
             Ok(piped) => piped,
@@ -95,6 +103,30 @@ fn main() {
     let count = args.count.unwrap_or_else(|| if piping { piped.len().div_ceil(table_count) as u32 } else { 1 });
     let piped_len = piped.len();
     let mut piped = piped.into_iter();
+
+    // With --unique, the entries each table still has left to draw (0-based).
+    let mut remaining: HashMap<&Key, Vec<usize>> = HashMap::new();
+    if args.unique && !piping {
+        let mut draws: HashMap<&Key, usize> = HashMap::new();
+        for roll in &rolls {
+            if let Roll::Table(key) = roll
+                && !key.template
+            {
+                *draws.entry(key).or_default() += count as usize;
+            }
+        }
+        for (key, draws) in draws {
+            let table = &tables.tables[key];
+            let len = table.entries.len();
+            if draws > len {
+                return error(format!(
+                    "--unique needs {draws} different entries from \"{}\" but it has only {len}",
+                    table.name
+                ));
+            }
+            remaining.insert(key, (0..len).collect());
+        }
+    }
 
     let mut picks = args.seed.map_or_else(Rng::new, Rng::with_seed);
     let dice = FastRand::new(picks.fork());
@@ -130,11 +162,21 @@ fn main() {
                         anstream::println!("{TOTAL}{total}{TOTAL:#}");
                     }
                 }
+                Roll::Table(key) if key.template => {
+                    let outcome = match tables.roll(key, &mut rngs, None) {
+                        Ok(outcome) => outcome,
+                        Err(err) => return error(err),
+                    };
+                    anstream::println!("{}", outcome.text);
+                    if args.verbose {
+                        print_details(&outcome.details);
+                    }
+                }
                 Roll::Table(key) => {
                     let pick = match piped.next() {
                         Some(pick) => Some(pick),
                         None if piping => return error(format!("ran out of piped numbers after {piped_len}")),
-                        None => None,
+                        None => remaining.get_mut(key).map(|left| draw(left, &mut rngs.picks)),
                     };
                     let outcome = match tables.roll(key, &mut rngs, pick) {
                         Ok(outcome) => outcome,
@@ -146,18 +188,8 @@ fn main() {
                         continue;
                     }
                     anstream::println!("{TOTAL}{}{TOTAL:#}", outcome.text);
-                    if !args.verbose {
-                        continue;
-                    }
-                    // Show every table pick, with each entry's rolls indented under it.
-                    for detail in &outcome.details {
-                        let indent = "  ".repeat(detail.depth);
-                        match &detail.kind {
-                            DetailKind::Pick { name, roll, sides } => {
-                                anstream::println!("{indent}{name} {MARKER}d{sides}{MARKER:#}[{roll}]");
-                            }
-                            DetailKind::Dice(evaled) => anstream::println!("{indent}  {}", render(evaled)),
-                        }
+                    if args.verbose {
+                        print_details(&outcome.details);
                     }
                 }
             }
@@ -169,6 +201,26 @@ fn main() {
             anstream::println!("{sum}");
         } else {
             anstream::println!("\n{MARKER}sum:{MARKER:#} {TOTAL}{sum}{TOTAL:#}");
+        }
+    }
+}
+
+/// Removes a random entry from `left` and returns it as a pick (starting at 1).
+/// `left` is never empty: --unique checks there are enough entries before rolling.
+fn draw(left: &mut Vec<usize>, rng: &mut Rng) -> i64 {
+    let index = left.swap_remove(rng.usize(..left.len()));
+    index as i64 + 1
+}
+
+/// Shows every table pick, with each entry's rolls indented under it.
+fn print_details(details: &[Detail]) {
+    for detail in details {
+        let indent = "  ".repeat(detail.depth);
+        match &detail.kind {
+            DetailKind::Pick { name, roll, sides } => {
+                anstream::println!("{indent}{name} {MARKER}d{sides}{MARKER:#}[{roll}]");
+            }
+            DetailKind::Dice(evaled) => anstream::println!("{indent}  {}", render(evaled)),
         }
     }
 }
@@ -196,19 +248,26 @@ fn read_piped(input: impl BufRead) -> Result<Vec<i64>, String> {
     Ok(numbers)
 }
 
-/// Something to roll: dice, or a loaded table (keyed by canonical path).
+/// Something to roll: dice, or a loaded table.
 enum Roll {
     Dice(Expr),
-    Table(PathBuf),
+    Table(Key),
+}
+
+/// Identifies a loaded table. The same file can be loaded both as a table and as a template.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    path: PathBuf,
+    template: bool,
 }
 
 /// All tables reachable from the command line, loaded up front.
 struct Tables {
-    tables: HashMap<PathBuf, Table>,
+    tables: HashMap<Key, Table>,
     max_depth: usize,
 }
 
-/// A list of entries rolled on with equal odds.
+/// A list of entries rolled on with equal odds. A template is a table with one entry: the whole file.
 struct Table {
     name: String,
     entries: Vec<Vec<Segment>>,
@@ -248,8 +307,8 @@ impl Tables {
     }
 
     /// Parses `text` as dice, or failing that as a table file relative to `dir`,
-    /// loading that table and every table it references.
-    fn resolve(&mut self, text: &str, dir: &Path) -> Result<Roll, String> {
+    /// loading that table (as a template if `template`) and every table it references.
+    fn resolve(&mut self, text: &str, dir: &Path, template: bool) -> Result<Roll, String> {
         match text.parse::<Expr>() {
             Ok(expr) => Ok(Roll::Dice(expr)),
             Err(err) => {
@@ -257,15 +316,16 @@ impl Tables {
                 if !path.is_file() {
                     return Err(format!("\"{text}\" is not dice or a table file: {err}"));
                 }
-                self.load(&path).map(Roll::Table)
+                self.load(&path, template).map(Roll::Table)
             }
         }
     }
 
-    fn load(&mut self, path: &Path) -> Result<PathBuf, String> {
+    fn load(&mut self, path: &Path, template: bool) -> Result<Key, String> {
         let name = tidy(path).display().to_string();
-        let read_err = |err| format!("could not read table \"{name}\": {err}");
-        let key = fs::canonicalize(path).map_err(read_err)?;
+        let kind = if template { "template" } else { "table" };
+        let read_err = |err| format!("could not read {kind} \"{name}\": {err}");
+        let key = Key { path: fs::canonicalize(path).map_err(read_err)?, template };
         if self.tables.contains_key(&key) {
             return Ok(key);
         }
@@ -275,6 +335,14 @@ impl Tables {
         self.tables.insert(key.clone(), Table { name: name.clone(), entries: Vec::new() });
 
         let dir = path.parent().unwrap_or(Path::new(""));
+        let entries =
+            if template { vec![self.parse_template(&text, dir, &name)?] } else { self.parse_table(&text, dir, &name)? };
+        self.tables.get_mut(&key).expect("registered above").entries = entries;
+        Ok(key)
+    }
+
+    /// One entry per line, skipping blank lines and # comments.
+    fn parse_table(&mut self, text: &str, dir: &Path, name: &str) -> Result<Vec<Vec<Segment>>, String> {
         let mut entries = Vec::new();
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -287,9 +355,19 @@ impl Tables {
         if entries.is_empty() {
             return Err(format!("table \"{name}\" has no entries"));
         }
+        Ok(entries)
+    }
 
-        self.tables.get_mut(&key).expect("registered above").entries = entries;
-        Ok(key)
+    /// The whole file as one entry, every line kept as written. Rolls may not span lines.
+    fn parse_template(&mut self, text: &str, dir: &Path, name: &str) -> Result<Vec<Segment>, String> {
+        let mut entry = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            if i > 0 {
+                entry.push(Segment::Text("\n".into()));
+            }
+            entry.extend(self.parse_entry(line, dir).map_err(|err| format!("{name} line {}: {err}", i + 1))?);
+        }
+        Ok(entry)
     }
 
     fn parse_entry(&mut self, line: &str, dir: &Path) -> Result<Vec<Segment>, String> {
@@ -308,7 +386,7 @@ impl Tables {
                 if part.is_empty() {
                     return Err("empty ``".into());
                 }
-                segments.push(Segment::Roll(self.resolve(part, dir)?));
+                segments.push(Segment::Roll(self.resolve(part, dir, false)?));
             }
         }
         Ok(segments)
@@ -316,7 +394,7 @@ impl Tables {
 
     /// Rolls on the table `key`, expanding any dice and tables in the picked entry.
     /// `pick` chooses the entry (starting at 1) instead of a random roll.
-    fn roll(&self, key: &Path, rngs: &mut Rngs, pick: Option<i64>) -> Result<Outcome<'_>, String> {
+    fn roll(&self, key: &Key, rngs: &mut Rngs, pick: Option<i64>) -> Result<Outcome<'_>, String> {
         let mut outcome = Outcome { text: String::new(), details: Vec::new() };
         self.roll_into(key, 0, rngs, pick, &mut outcome)?;
         Ok(outcome)
@@ -324,7 +402,7 @@ impl Tables {
 
     fn roll_into<'a>(
         &'a self,
-        key: &Path,
+        key: &Key,
         depth: usize,
         rngs: &mut Rngs,
         pick: Option<i64>,
@@ -344,8 +422,11 @@ impl Tables {
             },
             None => rngs.picks.usize(..len),
         };
-        let kind = DetailKind::Pick { name: &table.name, roll: index + 1, sides: table.entries.len() };
-        out.details.push(Detail { depth, kind });
+        // A template's single entry is not a pick worth showing.
+        if !key.template {
+            let kind = DetailKind::Pick { name: &table.name, roll: index + 1, sides: len };
+            out.details.push(Detail { depth, kind });
+        }
 
         for segment in &table.entries[index] {
             match segment {
@@ -441,7 +522,17 @@ mod tests {
         expr::{Describe, Expr},
     };
 
-    use super::{Rngs, Roll, Tables, read_piped, render, tidy};
+    use super::{Rngs, Roll, Tables, draw, read_piped, render, tidy};
+
+    #[test]
+    fn draw_never_repeats() {
+        let mut left: Vec<usize> = (0..5).collect();
+        let mut rng = Rng::with_seed(7);
+        let mut picks: Vec<i64> = (0..5).map(|_| draw(&mut left, &mut rng)).collect();
+        picks.sort();
+        assert_eq!(picks, vec![1, 2, 3, 4, 5]);
+        assert!(left.is_empty());
+    }
 
     #[test]
     fn render_matches_describe_without_drops() {
@@ -487,7 +578,7 @@ mod tests {
         let dir = dir("dice");
         fs::write(dir.join("t.txt"), "# comment\n\n  A `1d1 + 1` b  \n").unwrap();
         let mut tables = Tables::new(10);
-        let roll = tables.resolve("t.txt", &dir).unwrap();
+        let roll = tables.resolve("t.txt", &dir, false).unwrap();
         assert_eq!(roll_text(&tables, &roll, 1).unwrap(), "A 2 b");
     }
 
@@ -498,7 +589,7 @@ mod tests {
         fs::write(dir.join("sub/a.txt"), "got `b.txt`").unwrap();
         fs::write(dir.join("sub/b.txt"), "B").unwrap();
         let mut tables = Tables::new(10);
-        let roll = tables.resolve("sub/a.txt", &dir).unwrap();
+        let roll = tables.resolve("sub/a.txt", &dir, false).unwrap();
         assert_eq!(roll_text(&tables, &roll, 1).unwrap(), "got B");
     }
 
@@ -507,7 +598,7 @@ mod tests {
         let dir = dir("loop");
         fs::write(dir.join("a.txt"), "`a.txt`").unwrap();
         let mut tables = Tables::new(5);
-        let roll = tables.resolve("a.txt", &dir).unwrap();
+        let roll = tables.resolve("a.txt", &dir, false).unwrap();
         let err = roll_text(&tables, &roll, 1).unwrap_err();
         assert!(err.contains("max depth 5"), "{err}");
     }
@@ -519,7 +610,7 @@ mod tests {
         fs::write(dir.join("missing.txt"), "# c\n`nope.txt`").unwrap();
         fs::write(dir.join("empty.txt"), "# only a comment\n").unwrap();
         let mut tables = Tables::new(10);
-        let err = |tables: &mut Tables, name| tables.resolve(name, &dir).err().expect("should fail");
+        let err = |tables: &mut Tables, name| tables.resolve(name, &dir, false).err().expect("should fail");
         assert!(err(&mut tables, "unclosed.txt").ends_with("unclosed.txt line 2: unclosed `"));
         assert!(err(&mut tables, "missing.txt").contains("missing.txt line 2: \"nope.txt\" is not dice"));
         assert!(err(&mut tables, "empty.txt").contains("has no entries"));
@@ -530,7 +621,7 @@ mod tests {
         let dir = dir("seed");
         fs::write(dir.join("t.txt"), "a `1d6`\nb `1d20`\nc\nd\ne\nf").unwrap();
         let mut tables = Tables::new(10);
-        let roll = tables.resolve("t.txt", &dir).unwrap();
+        let roll = tables.resolve("t.txt", &dir, false).unwrap();
         let picks = |seed| (0..10u64).map(|i| roll_text(&tables, &roll, seed + i).unwrap()).collect::<Vec<_>>();
         assert_eq!(picks(42), picks(42));
     }
@@ -549,7 +640,7 @@ mod tests {
         fs::write(dir.join("t.txt"), "a\nb `u.txt`\nc").unwrap();
         fs::write(dir.join("u.txt"), "x\ny").unwrap();
         let mut tables = Tables::new(10);
-        let Roll::Table(key) = tables.resolve("t.txt", &dir).unwrap() else { panic!("expected table") };
+        let Roll::Table(key) = tables.resolve("t.txt", &dir, false).unwrap() else { panic!("expected table") };
         let pick = |pick| tables.roll(&key, &mut rngs(1), Some(pick)).map(|outcome| outcome.text);
         assert_eq!(pick(1).unwrap(), "a");
         assert!(["b x", "b y"].contains(&pick(2).unwrap().as_str()));
@@ -557,5 +648,35 @@ mod tests {
         for bad in [0, 4, -1] {
             assert!(pick(bad).unwrap_err().contains("t.txt\" (1-3)"));
         }
+    }
+
+    #[test]
+    fn template_keeps_every_line_and_expands_rolls() {
+        let dir = dir("template");
+        fs::write(dir.join("npc.txt"), "# NPC\n\nName: `names.txt`\nHP: `1d1 + 1`\n").unwrap();
+        fs::write(dir.join("names.txt"), "# comment\nBob").unwrap();
+        let mut tables = Tables::new(10);
+        let roll = tables.resolve("npc.txt", &dir, true).unwrap();
+        assert_eq!(roll_text(&tables, &roll, 1).unwrap(), "# NPC\n\nName: Bob\nHP: 2");
+    }
+
+    #[test]
+    fn same_file_loads_as_table_and_template() {
+        let dir = dir("both");
+        fs::write(dir.join("t.txt"), "a\nb").unwrap();
+        let mut tables = Tables::new(10);
+        let table = tables.resolve("t.txt", &dir, false).unwrap();
+        let template = tables.resolve("t.txt", &dir, true).unwrap();
+        assert_eq!(roll_text(&tables, &template, 1).unwrap(), "a\nb");
+        assert!(["a", "b"].contains(&roll_text(&tables, &table, 1).unwrap().as_str()));
+    }
+
+    #[test]
+    fn template_errors_report_line() {
+        let dir = dir("template-bad");
+        fs::write(dir.join("t.txt"), "fine\n`1d6\n`").unwrap();
+        let mut tables = Tables::new(10);
+        let err = tables.resolve("t.txt", &dir, true).err().expect("should fail");
+        assert!(err.ends_with("t.txt line 2: unclosed `"), "{err}");
     }
 }
