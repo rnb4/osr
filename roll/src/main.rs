@@ -1,9 +1,11 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt::Write,
     fs,
     io::{self, BufRead, IsTerminal},
+    ops::Range,
     path::{Component, Path, PathBuf},
+    rc::Rc,
 };
 
 use anstyle::{AnsiColor, Style};
@@ -19,9 +21,15 @@ const LONG_ABOUT: &str = "Dice Roller
 Each argument is rolled as dice if it parses as a dice expression, \
 otherwise it is read as a table file.
 
-Table files have one entry per line; blank lines and lines starting with # are ignored. \
-Anything inside backticks in an entry is rolled the same way: dice, or another table \
-file relative to the current one, e.g. `2d4` goblins from `lairs.txt`
+Tables have one entry per line. Blank lines and lines starting with # are ignored. \
+Start each named section with a heading such as [encounters]. The first heading \
+comes before any entries. Use \
+roll tables.txt#lairs to pick from [lairs], or roll --template tables.txt#npc to \
+render every line in [npc]. In a sectioned file, a bare filename selects the first section in either mode.
+
+Backticks expand dice or roll on a table, e.g. `2d4` goblins from `lairs.txt`. \
+Use `#lairs` for a section in the current file or `tables.txt#lairs` for a section \
+in a file relative to the current one.
 
 Numbers piped in on stdin pick table entries instead of random rolls, one per table \
 argument, e.g. roll d4 | roll encounters.txt picks entry 2 when the d4 rolls 2. Lines \
@@ -36,7 +44,7 @@ const ERROR: Style = AnsiColor::Red.on_default().bold();
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = LONG_ABOUT)]
 struct Args {
-    /// Dice expressions or table files, e.g. "1d20 + 2" "1d8" encounters.txt
+    /// Dice expressions, table files, or named sections, e.g. "1d20 + 2" encounters.txt#lairs
     #[arg(required = true)]
     rolls: Vec<String>,
 
@@ -60,7 +68,7 @@ struct Args {
     #[arg(long)]
     seed: Option<u64>,
 
-    /// Roll each table file as one whole document instead of picking a line (tables inside it are still rolled as tables)
+    /// Render the whole file or selected section, expanding backtick rolls
     #[arg(short, long)]
     template: bool,
 
@@ -254,20 +262,35 @@ enum Roll {
     Table(Key),
 }
 
-/// Identifies a loaded table. The same file can be loaded both as a table and as a template.
+/// Identifies a table or template within a canonical file.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     path: PathBuf,
+    section: Option<String>,
     template: bool,
 }
 
 /// All tables reachable from the command line, loaded up front.
 struct Tables {
+    sources: HashMap<PathBuf, Rc<Source>>,
     tables: HashMap<Key, Table>,
+    new_tables: Vec<Key>,
     max_depth: usize,
 }
 
-/// A list of entries rolled on with equal odds. A template is a table with one entry: the whole file.
+/// The original file and the locations of its named sections, in file order.
+struct Source {
+    text: String,
+    sections: Vec<Section>,
+}
+
+struct Section {
+    name: String,
+    body: Range<usize>,
+    header_line: usize,
+}
+
+/// A list of entries rolled on with equal odds. A template has one entry covering its entire body.
 struct Table {
     name: String,
     entries: Vec<Vec<Segment>>,
@@ -301,55 +324,149 @@ enum DetailKind<'a> {
     Dice(Evaled<'a>),
 }
 
-impl Tables {
-    fn new(max_depth: usize) -> Self {
-        Self { tables: HashMap::new(), max_depth }
-    }
-
-    /// Parses `text` as dice, or failing that as a table file relative to `dir`,
-    /// loading that table (as a template if `template`) and every table it references.
-    fn resolve(&mut self, text: &str, dir: &Path, template: bool) -> Result<Roll, String> {
-        match text.parse::<Expr>() {
-            Ok(expr) => Ok(Roll::Dice(expr)),
-            Err(err) => {
-                let path = dir.join(text);
-                if !path.is_file() {
-                    return Err(format!("\"{text}\" is not dice or a table file: {err}"));
+impl Source {
+    fn new(text: String, path: &str) -> Result<Self, String> {
+        let mut sections: Vec<Section> = Vec::new();
+        let first_content = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#'));
+        if first_content.and_then(section_header).is_some() {
+            let mut names = HashSet::new();
+            let mut offset = 0;
+            for (i, line) in text.split_inclusive('\n').enumerate() {
+                let start = offset;
+                offset += line.len();
+                let Some(name) = section_header(line.trim()) else { continue };
+                let header_line = i + 1;
+                if name.is_empty() || name.contains(['[', ']', '#', '`']) {
+                    return Err(format!("{path} line {header_line}: invalid section name {name:?}"));
                 }
-                self.load(&path, template).map(Roll::Table)
+                if !names.insert(name) {
+                    return Err(format!("{path} line {header_line}: duplicate section [{name}]"));
+                }
+                if let Some(previous) = sections.last_mut() {
+                    previous.body.end = start;
+                }
+                sections.push(Section { name: name.into(), body: offset..text.len(), header_line });
             }
         }
+        Ok(Self { text, sections })
+    }
+}
+
+/// The name in a standalone bracketed heading. The caller validates it in sectioned files.
+fn section_header(line: &str) -> Option<&str> {
+    Some(line.strip_prefix('[')?.strip_suffix(']')?.trim())
+}
+
+impl Tables {
+    fn new(max_depth: usize) -> Self {
+        Self { sources: HashMap::new(), tables: HashMap::new(), new_tables: Vec::new(), max_depth }
     }
 
-    fn load(&mut self, path: &Path, template: bool) -> Result<Key, String> {
-        let name = tidy(path).display().to_string();
+    /// Resolves one command-line roll and loads all the tables it references.
+    fn resolve(&mut self, text: &str, dir: &Path, template: bool) -> Result<Roll, String> {
+        let roll = self.resolve_from(text, dir, None, template);
+        if roll.is_err() {
+            // A failed load can leave new tables pointing to other unfinished tables.
+            for key in self.new_tables.drain(..) {
+                self.tables.remove(&key);
+            }
+        } else {
+            self.new_tables.clear();
+        }
+        roll
+    }
+
+    fn resolve_from(&mut self, text: &str, dir: &Path, source: Option<&Path>, template: bool) -> Result<Roll, String> {
+        let dice_err = match text.parse::<Expr>() {
+            Ok(expr) => return Ok(Roll::Dice(expr)),
+            Err(err) => err,
+        };
+        let file_err = || format!("\"{text}\" is not dice or a table file: {dice_err}");
+        let path = dir.join(text);
+        let (path, selector) = if path.is_file() {
+            (path, None)
+        } else {
+            let (file, selector) = text.rsplit_once('#').ok_or_else(file_err)?;
+            let selector = selector.trim();
+            if selector.is_empty() {
+                return Err(format!("missing section name in \"{text}\""));
+            }
+            let path = if file.is_empty() {
+                source.ok_or_else(|| format!("\"{text}\" needs a filename outside a table or template"))?.to_path_buf()
+            } else {
+                let path = dir.join(file);
+                if !path.is_file() {
+                    return Err(file_err());
+                }
+                path
+            };
+            (path, Some(selector))
+        };
+        self.load(&path, selector, template).map(Roll::Table)
+    }
+
+    fn load(&mut self, path: &Path, selector: Option<&str>, template: bool) -> Result<Key, String> {
+        let mut name = tidy(path).display().to_string();
         let kind = if template { "template" } else { "table" };
         let read_err = |err| format!("could not read {kind} \"{name}\": {err}");
-        let key = Key { path: fs::canonicalize(path).map_err(read_err)?, template };
+        let canonical = fs::canonicalize(path).map_err(read_err)?;
+        let source = match self.sources.entry(canonical.clone()) {
+            Entry::Occupied(entry) => Rc::clone(entry.get()),
+            Entry::Vacant(entry) => {
+                let text = fs::read_to_string(path).map_err(read_err)?;
+                Rc::clone(entry.insert(Rc::new(Source::new(text, &name)?)))
+            }
+        };
+        let section = match selector {
+            Some(selector) => Some(
+                source
+                    .sections
+                    .iter()
+                    .find(|section| section.name == selector)
+                    .ok_or_else(|| format!("\"{name}\" has no section \"{selector}\""))?,
+            ),
+            None => source.sections.first(),
+        };
+        let key = Key { path: canonical, section: section.map(|section| section.name.clone()), template };
         if self.tables.contains_key(&key) {
             return Ok(key);
         }
-        let text = fs::read_to_string(path).map_err(read_err)?;
+        let (text, first_line) = if let Some(section) = section {
+            name.push('#');
+            name.push_str(&section.name);
+            (&source.text[section.body.clone()], section.header_line + 1)
+        } else {
+            (source.text.as_str(), 1)
+        };
 
         // Register before parsing entries so tables that reference each other terminate.
+        self.new_tables.push(key.clone());
         self.tables.insert(key.clone(), Table { name: name.clone(), entries: Vec::new() });
 
-        let dir = path.parent().unwrap_or(Path::new(""));
-        let entries =
-            if template { vec![self.parse_template(&text, dir, &name)?] } else { self.parse_table(&text, dir, &name)? };
+        let entries = if template {
+            vec![self.parse_template(text, path, &name, first_line)?]
+        } else {
+            self.parse_table(text, path, &name, first_line)?
+        };
         self.tables.get_mut(&key).expect("registered above").entries = entries;
         Ok(key)
     }
 
     /// One entry per line, skipping blank lines and # comments.
-    fn parse_table(&mut self, text: &str, dir: &Path, name: &str) -> Result<Vec<Vec<Segment>>, String> {
+    fn parse_table(
+        &mut self,
+        text: &str,
+        path: &Path,
+        name: &str,
+        first_line: usize,
+    ) -> Result<Vec<Vec<Segment>>, String> {
         let mut entries = Vec::new();
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let entry = self.parse_entry(line, dir).map_err(|err| format!("{name} line {}: {err}", i + 1))?;
+            let entry = self.parse_entry(line, path).map_err(|err| format!("{name} line {}: {err}", first_line + i))?;
             entries.push(entry);
         }
         if entries.is_empty() {
@@ -358,23 +475,30 @@ impl Tables {
         Ok(entries)
     }
 
-    /// The whole file as one entry, every line kept as written. Rolls may not span lines.
-    fn parse_template(&mut self, text: &str, dir: &Path, name: &str) -> Result<Vec<Segment>, String> {
+    /// The entire body as one entry, every line kept as written. Rolls may not span lines.
+    fn parse_template(
+        &mut self,
+        text: &str,
+        path: &Path,
+        name: &str,
+        first_line: usize,
+    ) -> Result<Vec<Segment>, String> {
         let mut entry = Vec::new();
         for (i, line) in text.lines().enumerate() {
             if i > 0 {
                 entry.push(Segment::Text("\n".into()));
             }
-            entry.extend(self.parse_entry(line, dir).map_err(|err| format!("{name} line {}: {err}", i + 1))?);
+            entry.extend(self.parse_entry(line, path).map_err(|err| format!("{name} line {}: {err}", first_line + i))?);
         }
         Ok(entry)
     }
 
-    fn parse_entry(&mut self, line: &str, dir: &Path) -> Result<Vec<Segment>, String> {
+    fn parse_entry(&mut self, line: &str, path: &Path) -> Result<Vec<Segment>, String> {
         if line.matches('`').count() % 2 == 1 {
             return Err("unclosed `".into());
         }
         let mut segments = Vec::new();
+        let dir = path.parent().unwrap_or(Path::new(""));
         // Splitting on backticks alternates plain text and roll references.
         for (i, part) in line.split('`').enumerate() {
             if i % 2 == 0 {
@@ -386,7 +510,7 @@ impl Tables {
                 if part.is_empty() {
                     return Err("empty ``".into());
                 }
-                segments.push(Segment::Roll(self.resolve(part, dir, false)?));
+                segments.push(Segment::Roll(self.resolve_from(part, dir, Some(path), false)?));
             }
         }
         Ok(segments)
@@ -678,5 +802,97 @@ mod tests {
         let mut tables = Tables::new(10);
         let err = tables.resolve("t.txt", &dir, true).err().expect("should fail");
         assert!(err.ends_with("t.txt line 2: unclosed `"), "{err}");
+    }
+
+    #[test]
+    fn named_tables_select_and_number_entries_by_section() {
+        let dir = dir("named");
+        fs::write(dir.join("t.txt"), "# note\r\n\r\n [ first ] \r\nA\r\n[ second table ]\r\nB\r\n# note\r\nC").unwrap();
+        let mut tables = Tables::new(10);
+        let Roll::Table(first) = tables.resolve("t.txt", &dir, false).unwrap() else { panic!("expected table") };
+        let Roll::Table(alias) = tables.resolve("./t.txt#first", &dir, false).unwrap() else {
+            panic!("expected table")
+        };
+        let Roll::Table(second) = tables.resolve("t.txt#second table", &dir, false).unwrap() else {
+            panic!("expected table")
+        };
+        assert!(first == alias);
+        assert!(first != second);
+        let pick = |key, n| tables.roll(key, &mut rngs(1), Some(n)).map(|outcome| outcome.text);
+        assert_eq!(pick(&first, 1).unwrap(), "A");
+        assert_eq!(pick(&second, 1).unwrap(), "B");
+        assert_eq!(pick(&second, 2).unwrap(), "C");
+        assert!(pick(&second, 3).unwrap_err().ends_with("t.txt#second table\" (1-2)"));
+    }
+
+    #[test]
+    fn named_templates_keep_body_and_roll_referenced_sections_as_tables() {
+        let dir = dir("named-template");
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(
+            dir.join("sub/t.txt"),
+            "# file note\n[npc]\n# character\n  Name: `#names`  \n\nHP: `1d1 + 1`\n[sign]\nHere: `../places.txt#town`\n[names]\n# note\nBob\n",
+        ).unwrap();
+        fs::write(dir.join("places.txt"), "[village]\nOther\n[town]\nCrossroads").unwrap();
+        let mut tables = Tables::new(10);
+        let first = tables.resolve("sub/t.txt", &dir, true).unwrap();
+        let sign = tables.resolve("sub/t.txt#sign", &dir, true).unwrap();
+        let names = tables.resolve("sub/t.txt#names", &dir, true).unwrap();
+        assert_eq!(roll_text(&tables, &first, 1).unwrap(), "# character\n  Name: Bob  \n\nHP: 2");
+        assert_eq!(roll_text(&tables, &sign, 1).unwrap(), "Here: Crossroads");
+        assert_eq!(roll_text(&tables, &names, 1).unwrap(), "# note\nBob");
+    }
+
+    #[test]
+    fn cycles_between_named_sections_hit_max_depth() {
+        let dir = dir("named-cycle");
+        fs::write(dir.join("t.txt"), "[one]\n`#two`\n[two]\n`t.txt#one`").unwrap();
+        let mut tables = Tables::new(5);
+        let roll = tables.resolve("t.txt", &dir, false).unwrap();
+        let err = roll_text(&tables, &roll, 1).unwrap_err();
+        assert!(err.ends_with("t.txt#two\" is nested deeper than max depth 5"), "{err}");
+    }
+
+    #[test]
+    fn named_section_errors_report_the_file_and_original_line() {
+        let dir = dir("named-errors");
+        fs::write(dir.join("t.txt"), "# note\n[ok]\nA\n[bad]\n\n`1d6\n[empty]\n# note\n").unwrap();
+        fs::write(dir.join("duplicate.txt"), "[same]\nA\n[ same ]\nB").unwrap();
+        fs::write(dir.join("invalid.txt"), "[bad#name]\nA").unwrap();
+        let mut tables = Tables::new(10);
+        let ok = tables.resolve("t.txt", &dir, false).unwrap();
+        let mut err = |name, template| tables.resolve(name, &dir, template).err().expect("should fail");
+        assert!(err("t.txt#OK", false).ends_with("t.txt\" has no section \"OK\""));
+        assert!(err("t.txt#", false).contains("missing section name"));
+        assert!(err("t.txt#empty", false).ends_with("t.txt#empty\" has no entries"));
+        for template in [false, true] {
+            assert!(err("t.txt#bad", template).ends_with("t.txt#bad line 6: unclosed `"));
+        }
+        assert!(err("duplicate.txt", false).ends_with("duplicate.txt line 3: duplicate section [same]"));
+        assert!(err("invalid.txt", true).ends_with("invalid.txt line 1: invalid section name \"bad#name\""));
+        assert_eq!(roll_text(&tables, &ok, 1).unwrap(), "A");
+    }
+
+    #[test]
+    fn failed_section_load_discards_new_tables_in_the_cycle() {
+        let dir = dir("named-failed-cycle");
+        fs::write(dir.join("t.txt"), "[one]\n`#two`\n`unclosed\n[two]\n`#one`").unwrap();
+        let mut tables = Tables::new(10);
+        assert!(tables.resolve("t.txt", &dir, false).is_err());
+        let err = tables.resolve("t.txt#two", &dir, false).err().expect("should fail");
+        assert!(err.ends_with("t.txt#one line 3: unclosed `"), "{err}");
+    }
+
+    #[test]
+    fn literal_hash_paths_and_bracketed_legacy_entries_still_work() {
+        let dir = dir("named-literal");
+        fs::write(dir.join("t.txt"), "[one]\nA").unwrap();
+        fs::write(dir.join("t.txt#one"), "literal\n[bracketed entry]").unwrap();
+        fs::write(dir.join("more#tables.txt"), "[one]\nB").unwrap();
+        let mut tables = Tables::new(10);
+        let Roll::Table(literal) = tables.resolve("t.txt#one", &dir, false).unwrap() else { panic!("expected table") };
+        let named = tables.resolve("more#tables.txt#one", &dir, false).unwrap();
+        assert_eq!(tables.roll(&literal, &mut rngs(1), Some(2)).unwrap().text, "[bracketed entry]");
+        assert_eq!(roll_text(&tables, &named, 1).unwrap(), "B");
     }
 }
