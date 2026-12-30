@@ -1,0 +1,12 @@
+# A bundle of tables and a template. Try completing this filename after # in Bash.
+[encounters]
+`2d4` goblins from `#lairs`
+A lone `monsters/monsters.txt`
+
+[lairs]
+the old mill
+a cave with `1d3` exits
+
+[npc]
+Creature: `monsters/monsters.txt`
+Lair: `#lairs`

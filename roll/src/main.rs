@@ -9,7 +9,7 @@ use std::{
 };
 
 use anstyle::{AnsiColor, Style};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use fastrand::Rng;
 use tyche::{
     dice::{DieRoll, Rolled, roller::FastRand},
@@ -34,7 +34,9 @@ in a file relative to the current one.
 Numbers piped in on stdin pick table entries instead of random rolls, one per table \
 argument, e.g. roll d4 | roll encounters.txt picks entry 2 when the d4 rolls 2. Lines \
 that are not a whole number, like dice breakdowns, are ignored. Tables referenced \
-inside entries are still rolled randomly.";
+inside entries are still rolled randomly.
+
+Enable Bash section completion with source <(roll --completions bash).";
 
 const DROPPED: Style = Style::new().dimmed().strikethrough();
 const MARKER: Style = Style::new().dimmed();
@@ -45,7 +47,7 @@ const ERROR: Style = AnsiColor::Red.on_default().bold();
 #[command(version, about, long_about = LONG_ABOUT)]
 struct Args {
     /// Dice expressions, table files, or named sections, e.g. "1d20 + 2" encounters.txt#lairs
-    #[arg(required = true)]
+    #[arg(required_unless_present_any = ["completions", "complete_sections"])]
     rolls: Vec<String>,
 
     /// Print only totals and table entries
@@ -80,12 +82,34 @@ struct Args {
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
     max_depth: u32,
 
+    /// Print a shell completion script for named sections
+    #[arg(long, value_name = "SHELL", exclusive = true)]
+    completions: Option<CompletionShell>,
+
+    #[arg(long, hide = true, exclusive = true)]
+    complete_sections: Option<String>,
+
     #[command(flatten)]
     color: colorchoice_clap::Color,
 }
 
+#[derive(Clone, Debug, ValueEnum)]
+enum CompletionShell {
+    Bash,
+}
+
 fn main() {
     let args = Args::parse();
+    if let Some(CompletionShell::Bash) = args.completions {
+        print!("{}", include_str!("roll.bash"));
+        return;
+    }
+    if let Some(word) = args.complete_sections {
+        for candidate in complete_sections(&word) {
+            println!("{candidate}");
+        }
+        return;
+    }
     args.color.write_global();
 
     let mut tables = Tables::new(args.max_depth as usize);
@@ -355,6 +379,34 @@ impl Source {
 /// The name in a standalone bracketed heading. The caller validates it in sectioned files.
 fn section_header(line: &str) -> Option<&str> {
     Some(line.strip_prefix('[')?.strip_suffix(']')?.trim())
+}
+
+fn complete_sections(word: &str) -> Vec<String> {
+    let Some((file, prefix)) = word.rsplit_once('#') else { return Vec::new() };
+    let path = match file.strip_prefix("~/") {
+        Some(relative) => {
+            let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+            PathBuf::from(home).join(relative)
+        }
+        None => PathBuf::from(file),
+    };
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let Ok(text) = fs::read_to_string(&path) else { return Vec::new() };
+    let Ok(source) = Source::new(text, file) else { return Vec::new() };
+    source
+        .sections
+        .into_iter()
+        .filter(|section| section.name.starts_with(prefix.trim_start()))
+        .filter_map(|section| {
+            // An existing literal filename would take precedence over this section.
+            let mut literal = path.as_os_str().to_os_string();
+            literal.push("#");
+            literal.push(&section.name);
+            (!Path::new(&literal).is_file()).then(|| format!("{file}#{}", section.name))
+        })
+        .collect()
 }
 
 impl Tables {
@@ -646,7 +698,7 @@ mod tests {
         expr::{Describe, Expr},
     };
 
-    use super::{Rngs, Roll, Tables, draw, read_piped, render, tidy};
+    use super::{Rngs, Roll, Tables, complete_sections, draw, read_piped, render, tidy};
 
     #[test]
     fn draw_never_repeats() {
@@ -894,5 +946,20 @@ mod tests {
         let named = tables.resolve("more#tables.txt#one", &dir, false).unwrap();
         assert_eq!(tables.roll(&literal, &mut rngs(1), Some(2)).unwrap().text, "[bracketed entry]");
         assert_eq!(roll_text(&tables, &named, 1).unwrap(), "B");
+    }
+
+    #[test]
+    fn section_completion_lists_matching_headers_without_loading_entries() {
+        let dir = dir("section-completion");
+        let file = dir.join("my# tables.txt");
+        fs::write(&file, "# note\n[lairs]\n`missing.txt`\n[lair names]\nName\n[monsters]\nTroll").unwrap();
+        let file = file.to_str().unwrap();
+        let complete = |prefix| complete_sections(&format!("{file}#{prefix}"));
+        assert_eq!(complete("lair"), [format!("{file}#lairs"), format!("{file}#lair names")]);
+        assert!(complete("Lair").is_empty());
+
+        fs::write(format!("{file}#lairs"), "literal").unwrap();
+        assert_eq!(complete("lair"), [format!("{file}#lair names")]);
+        assert!(complete_sections(file).is_empty());
     }
 }
